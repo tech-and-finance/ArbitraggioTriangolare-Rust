@@ -1,0 +1,69 @@
+[Unit]
+Description=ArbitraggioTriangolare-Rust (Binance triangular arbitrage bot)
+Documentation=https://github.com/tech-and-finance/ArbitraggioTriangolare-Rust
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/arbitraggio-rust
+
+# Required env: BINANCE_API_KEY, BINANCE_SECRET_KEY (testnet first!)
+# Optional: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, RUST_LOG
+EnvironmentFile=/home/ubuntu/arbitraggio-rust/.env
+
+ExecStart=/home/ubuntu/arbitraggio-rust/arbitraggio-triangolare \
+    --config /home/ubuntu/arbitraggio-rust/config.toml
+
+# Graceful shutdown via SIGTERM. Code has a 30s in-flight grace deadline;
+# systemd TimeoutStopSec=35 leaves 5s margin for log flush + journald sync
+# before SIGKILL (Gemini Mod 14 re-review post-fix: avoid race where systemd
+# kills the process at the same instant the in-flight loop expires).
+KillSignal=SIGTERM
+TimeoutStopSec=35
+
+# Restart on failure (but not on clean exit).
+Restart=on-failure
+RestartSec=10
+
+# CPU pinning corretto t3.micro (2 vCPU: 0 e 1). Pre-fix era "1 2 3" — invalid
+# su 2-vCPU instance, systemd silenziosamente ignorava i core 2-3 inesistenti.
+CPUAffinity=0 1
+
+# Max user priority — riduce jitter da context switch sotto carico.
+# NB: no RT FIFO (CPUSchedulingPolicy=fifo) per evitare starvation OS housekeeping.
+Nice=-20
+
+# Memory limit (kill before OOM if leak).
+MemoryMax=512M
+
+# I/O priority best-effort priority 0 (massima nella classe).
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+
+# Disable core dumps (security: no secret dump on crash).
+LimitCORE=0
+
+# Ulimits.
+LimitNOFILE=65536
+LimitNPROC=2048
+
+# Logging via journald (rotated automatically).
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=arbitraggio
+
+# Security hardening.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/arbitraggio-rust /home/ubuntu/depth-data
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,44 @@
+[Unit]
+Description=Binance L2 depth-20 collector for arbitrage backtest dataset
+After=network-online.target arbitraggio.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu
+
+# Use the Python venv from the legacy Python repo (websockets 16.0 already installed).
+ExecStart=/home/ubuntu/ArbitraggioTriangolare/venv/bin/python /home/ubuntu/depth_collector.py
+
+# CPU pin to core 0 — leave cores 1-3 to the Rust bot (which has CPUAffinity=1 2 3).
+CPUAffinity=0
+
+# Memory: bumped 128→256M after observing ~13 MB/h leak with 104 symbols
+# (Python asyncio buffers + gzip stream + heap fragmentation).
+MemoryMax=256M
+
+KillSignal=SIGTERM
+TimeoutStopSec=15
+# Restart=always + RuntimeMaxSec=6h: systemd kills the service every 6h and
+# restarts it automatically, bounding memory growth. Gap ~1-2 sec per cycle,
+# dataset loses at most 100 msg (gzip flush every 100 msg in collector).
+Restart=always
+RestartSec=5
+RuntimeMaxSec=21600
+
+# Logging via journald.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=depth-collector
+
+# Security hardening (write only to depth-data dir).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/depth-data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

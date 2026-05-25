@@ -1,0 +1,149 @@
+[package]
+name = "arbitraggio-triangolare-rust"
+version = "0.1.0"
+edition = "2021"
+authors = ["Domenico Giordano"]
+description = "Rust port of triangular arbitrage bot for Binance — sub-20ms reaction target"
+license = "MIT"
+repository = "https://github.com/tech-and-finance/ArbitraggioTriangolare-Rust"
+readme = "README.md"
+
+[dependencies]
+# ============================================================================
+# Async runtime — tokio multi-thread for setup/REST, hot path is CPU-pinned
+# single-thread (no tokio::spawn in hot path; persistent tasks + channels)
+# ============================================================================
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+
+# ============================================================================
+# WebSocket — fastwebsockets is ~10x faster than tokio-tungstenite (zero-copy).
+# tokio-rustls + webpki-roots for TLS handshake on Binance wss://.
+# ============================================================================
+fastwebsockets = { version = "0.10", features = ["upgrade"] }
+hyper = { version = "1", features = ["client"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+
+# ============================================================================
+# HTTP client (Binance REST for setup + emergency liquidation)
+# rustls (no OpenSSL = better cross-compile)
+# ============================================================================
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "http2"], default-features = false }
+
+# ============================================================================
+# JSON parsing — simd-json is 5-10x faster than serde_json on hot path
+# (uses SIMD AVX2/SSE for tape-based parsing)
+# ============================================================================
+simd-json = "0.14"
+serde = { version = "1", features = ["derive"] }
+# serde_json kept for non-hot-path setup (exchangeInfo etc.)
+serde_json = "1"
+
+# ============================================================================
+# Decimal arithmetic — fixed-point i64 custom (scale 10^8 = Binance precision)
+# is 20-50x faster than rust_decimal. We don't need arbitrary precision,
+# Binance qty/price has fixed 8-decimal precision.
+# rust_decimal kept ONLY for setup/config parsing where ergonomics > perf.
+# ============================================================================
+rust_decimal = { version = "1", features = ["serde"] }
+rust_decimal_macros = "1"
+
+# ============================================================================
+# HMAC-SHA256 signing — `ring` is fastest implementation in Rust ecosystem
+# (assembly-accelerated, audited cryptography from BoringSSL fork)
+# ============================================================================
+ring = "0.17"
+hex = "0.4"
+
+# ============================================================================
+# Lock-free SPSC channel for Producer (WS reader) ↔ Consumer (analysis+exec)
+# crossbeam-channel: industry standard, ~50ns send+recv
+# flume: alternative, slightly slower but simpler API
+# ============================================================================
+crossbeam-channel = "0.5"
+crossbeam-utils = "0.8"
+
+# ============================================================================
+# CPU pinning: portable across Windows/Linux/macOS, avoids hand-rolling
+# libc::sched_setaffinity + Win32 SetThreadAffinityMask.
+# ============================================================================
+core_affinity = "0.8"
+
+# ============================================================================
+# Memory allocator — mimalloc reduces fragmentation + jitter for hot path
+# Microsoft's allocator, 10-30% improvement on allocation-heavy workloads
+# ============================================================================
+mimalloc = { version = "0.1", default-features = false }
+
+# ============================================================================
+# Config — TOML for human-readable config, env for secrets
+# ============================================================================
+toml = "0.8"
+
+# ============================================================================
+# Logging — tracing with non-blocking file appender (no I/O in hot path)
+# ============================================================================
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-appender = "0.2"
+
+# ============================================================================
+# Error handling
+# ============================================================================
+anyhow = "1"
+thiserror = "1"
+
+# ============================================================================
+# Date/time
+# ============================================================================
+chrono = "0.4"
+
+# ============================================================================
+# CLI
+# ============================================================================
+clap = { version = "4", features = ["derive", "env"] }
+
+[dev-dependencies]
+# Property-based testing for math correctness vs Python reference
+proptest = "1"
+
+# Snapshot testing for parity vs Python output
+insta = { version = "1", features = ["yaml"] }
+
+# Benchmark
+criterion = { version = "0.5", features = ["html_reports"] }
+
+# ============================================================================
+# Release profile — maximum optimization
+# ============================================================================
+[profile.release]
+opt-level = 3
+lto = "fat"           # link-time optimization across entire binary
+codegen-units = 1     # max optim, slower compile
+strip = true
+panic = "abort"       # smaller binary, no unwinding overhead
+debug = false
+overflow-checks = false  # release: trust math (release-checked separately)
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+# Release-with-debug for profiling (keeps symbols)
+[profile.release-debug]
+inherits = "release"
+debug = 1
+strip = false
+
+# Bench targets — Modulo 13 Performance benchmark
+[[bench]]
+name = "triangle_eval"
+harness = false
+
+[[bench]]
+name = "hmac_sign"
+harness = false

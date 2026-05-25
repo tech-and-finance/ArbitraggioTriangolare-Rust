@@ -1,0 +1,42 @@
+# Rust build artifacts
+target/
+Cargo.lock.bak
+**/*.rs.bk
+
+# Cargo lock — keep for binaries
+# (commenta la riga sotto se library; questo è binary, quindi tieni il lock)
+# Cargo.lock
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Claude Code (private to repo)
+.claude/
+CLAUDE.md
+.claude-conversations/
+
+# Env & secrets
+.env
+.env.local
+.env.*.local
+secrets/
+*.pem
+*.key
+
+# Logs / runtime
+*.log
+logs/
+run-*.log
+profitable_opportunities.txt
+arbitrage_*.txt
+anomalies.txt
+
+# Coverage
+coverage/
+*.profraw
+*.profdata

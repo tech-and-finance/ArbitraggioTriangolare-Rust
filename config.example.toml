@@ -1,0 +1,49 @@
+# ArbitraggioTriangolare-Rust — example config
+# Copy to `config.toml` and adjust. Secrets stay in env vars (BINANCE_API_KEY,
+# BINANCE_SECRET_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID).
+
+[trading]
+# Master kill switch. NEVER set to true without explicit human review.
+auto_trade_enabled = false
+
+# Use Binance Spot Testnet (testnet.binance.vision). Default true for safety.
+dry_run_mode = true
+
+# Budget per simulated triangle (USDT). 22 = retail probe size.
+simulation_budget_usdt = 22
+
+# Min profit threshold (basis points = 1/100 of 1%). 5 bps = 0.05% net.
+min_profit_bps = 5
+
+# Trading fee per leg (basis points × 100). 7500 = 0.075% (BNB discount).
+trading_fee_bps_x100 = 7500
+
+# Safety buffer on top-of-book qty (basis points). 8000 = 80%.
+buffer_bps = 8000
+
+[network]
+ws_url = "wss://stream.binance.com:9443/stream"
+rest_url = "https://api.binance.com"
+reconnect_initial_secs = 5
+reconnect_max_secs = 60
+
+[runtime]
+# CPU pinning. Producer = WS reader thread. Consumer = analysis+exec thread.
+producer_core = 1
+consumer_core = 2
+
+# SPSC ring buffer between Producer and Consumer. MUST be power of 2.
+# 65536 = ~50s of buffering at peak burst (volatility spike protection,
+# Gemini Module 6 HIGH fix: smaller values risk dropping triggers during
+# the moments where opps are richest).
+ring_capacity = 65536
+
+# 1-in-N sampling for backpressure WARN logs (avoids log flood).
+backpressure_log_sample = 100
+
+# Max age of a price snapshot to be considered fresh (ms).
+price_staleness_ms = 60000
+
+[telegram]
+enabled = true
+cooldown_secs = 60
