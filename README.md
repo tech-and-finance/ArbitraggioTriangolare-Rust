@@ -1,162 +1,153 @@
-# ArbitraggioTriangolare-Rust
+# arbitraggio-triangolare-rust
 
-Rust port of the triangular arbitrage bot originally implemented in Python (see [tech-and-finance/ArbitraggioTriangolare](https://github.com/tech-and-finance/ArbitraggioTriangolare)).
+> I rebuilt my Python triangular-arbitrage bot in Rust to test, properly, whether
+> retail triangular arbitrage actually works on Binance Spot.
+>
+> **It doesn't.** This is the engine that proved it — and the part most backtests
+> get wrong is why.
 
-## Architectural note: tokio is allowed (and confined)
+A lock-free, CPU-pinned triangular-arbitrage engine for Binance Spot, with a
+**filter-replicating shadow trader** that measures *executable* profit — not the
+fantasy profit a naive backtest reports.
 
-The WS networking layer (`src/ws_connection.rs`, `src/producer.rs`) uses an
-**isolated `current_thread` Tokio runtime** to leverage `fastwebsockets`'
-zero-copy SIMD frame parsing without polluting the synchronous analysis core.
-The runtime is hosted inside a CPU-pinned `std::thread`, hosting one persistent
-WS task per connection — effectively a sync loop wearing async clothes.
+Companion to the Python original ([tech-and-finance/ArbitraggioTriangolare](https://github.com/tech-and-finance/ArbitraggioTriangolare))
+and to the write-up *"Why your triangular-arbitrage backtest lies"* (link TBD).
 
-The hot-path Consumer (analysis + decision, `src/consumer.rs`, Module 7) is
-**100% sync**: `std::thread` + `crossbeam-channel` SPSC receive + inline triangle
-evaluation. Zero tokio, zero async overhead.
+---
 
-Validated by Gemini Flash high architecture review (2026-05-09): tokio jitter
-on a CPU-pinned thread is <50µs, lost in the noise of 500µs-2ms public-internet
-RTT to Binance. Switching to all-sync (tungstenite-sync + ureq) was evaluated
-and rejected: ROI negative (8-15h re-implementation, ~80% probability of
-re-introducing already-fixed bugs around timeouts, fragmentation, ping/pong).
+## The question
 
-## Why Rust (and not C++)
+A triangular arbitrage is three trades that start and end in the same asset
+(e.g. `USDT → BTC → SAGA → USDT`). If the product of the three rates beats the
+compounded fee, you profit. On Binance VIP0 + BNB discount the floor is
+`1 − (1 − 0.00075)³ = 22.48 bps` per cycle.
 
-Reviewed with Gemini Flash high (2026-05-09):
-- Performance delta C++ vs Rust on this workload: **<5%** (90% of time is network I/O)
-- Rust wins on: safety (zero segfault/race risk = no $$ lost in HFT), ecosystem (`fastwebsockets`, `serde`, `binance-rs`), AI-assist quality (compiler-driven self-correction), time-to-market (4-5x less effort vs C++ from-scratch).
-- C++ template-heavy compile times + UB risk make iteration permanent painful for a Python+Go background.
+On paper it's the "hello world" of market-neutral trading. Scan 5,196 triangles,
+flag the ones above threshold, count your money.
 
-## Performance target
+The Python version did exactly that and reported **4,677 "profitable"
+opportunities** out of 27,579 detections. That number is a measurement bug, not a
+trading edge — and the gap between the two is the whole point of this repo.
 
-The Python implementation runs at ~150ms reaction time on AWS Tokyo t3.micro.
+## The engine
 
-Rust target on c5.xlarge ($160/mo) with optimized stack:
-
-| Step | Budget |
-|---|---|
-| Inbound network (Binance Tokyo → EC2) | 1.5-2.5 ms |
-| WS read + simd-json parse | 0.05-0.1 ms |
-| State update + 5k triangle re-eval (single-thread, CPU-pinned) | **0.2-0.5 ms** |
-| Decision + order prep | 0.05 ms |
-| HMAC sign (crate `ring`) | 0.3-0.8 ms |
-| Outbound order send | 1.5-2.5 ms |
-| Binance matching engine (out of our control) | 5-15 ms |
-| **Total reaction** | **10-22 ms (8-15x speedup vs Python 150ms)** |
-
-Internal latency budget < 2ms. The bottleneck becomes Binance matching engine.
-
-## Architecture
-
-**2-thread model** with explicit CPU pinning:
-- **Producer thread** (CPU 1): WebSocket reader → `simd-json` parse → publish to ring buffer
-- **Consumer thread** (CPU 2): drain ring → update double-buffered orderbook → triangle re-eval → decision → HMAC sign → fire order
-
-Communication: **lock-free SPSC ring buffer** (`crossbeam-channel`) between producer and consumer.
-
-NO global locks, NO tokio::spawn in hot path, NO time-based coalescing.
+Two CPU-pinned OS threads, no async in the hot path, no global locks:
 
 ```
-                                ┌──────────────┐
-        Binance WS────► CPU 1 ──┤Producer thread├─► Ring Buffer
-        (TLS+WSS)              ╓└──────────────┘   (SPSC, 4096 slots)
-                               ╙                        │
+                          ┌────────────────┐
+   Binance WS ──► CPU 1 ──┤ Producer thread ├──► SPSC ring (crossbeam)
+   (TLS/WSS)              └────────────────┘            │
                                                         ▼
-                                ┌─────────────────┐  CPU 2
-                                │Consumer thread  │ ◄─┘
-                                │  → drain ring   │
-                                │  → update OB    │
-                                │  → 5k triangle  │
-                                │  → decide       │
-                                │  → HMAC sign    │
-                                │  → REST/WS order│
-                                └─────────────────┘
-                                        │
-                                        ▼
-                             Binance Order REST/WS API
+                          ┌─────────────────────┐    CPU 2
+                          │ Consumer thread      │ ◄──┘
+                          │  drain ring          │
+                          │  update seqlock book │
+                          │  scan 5,196 triangles│
+                          │  decide → HMAC sign  │
+                          │  (shadow / REST / WS)│
+                          └─────────────────────┘
 ```
 
-## Data structures
+- **Producer** (CPU 1): `fastwebsockets` zero-copy read → `simd-json` parse →
+  publish to a lock-free SPSC ring buffer.
+- **Consumer** (CPU 2, 100% sync): drain ring → update a seqlock double-buffered
+  orderbook → re-evaluate affected triangles → decide → `ring` HMAC-SHA256 sign.
+- Custom `Fixed8` fixed-point arithmetic (`i64`, scale 10⁸), bit-exact with
+  Python's `Decimal.ROUND_DOWN`, 20–50× faster than `rust_decimal` on the hot path.
 
-| Layer | Choice | Rationale |
-|---|---|---|
-| Triangle index | `Vec<[u32; 3]>` (flat, indexed by symbol_id) | L1/L2 cache prefetcher friendly. NO HashMap hot path. |
-| Order book | `[(AtomicU64, AtomicU64); 1300]` for bid/ask + qty | Lock-free single-writer / multi-reader. Atomic swap. |
-| Symbol → id map | Built once at boot, immutable thereafter | `&'static [&'static str; 1300]` |
-| Decimal math | Fixed-point `i64` with scale 10^8 (Binance precision) | 20-50x faster than `rust_decimal`. Bit-exact with Python `Decimal` if rounding mode matches. |
+Benchmarked (criterion, release): **4.4 ns** to read+evaluate one triangle,
+**~30 µs** for a full 5,196-triangle universe scan, **237 ns** per HMAC signature,
+**~70 ms** cold-boot pipeline. Internal latency budget is sub-2ms; end-to-end
+reaction is a **target of ~8–20 ms** (network + matching engine dominated) — note
+this is a design target, the engine has only ever run in shadow mode, never with
+real capital.
 
-## Stack (Cargo.toml)
+~7,500 LOC in `src/` across 19 modules, 100+ unit and integration tests.
+Architecture validated across ~12 rounds of adversarial code review.
 
-| Concern | Crate | Why this and not X |
-|---|---|---|
-| Async runtime | `tokio` (multi-thread for setup, single-thread hot path) | Industry standard; glommio/monoio io_uring less mature on EC2 |
-| WebSocket | `fastwebsockets` | ~10x faster than `tokio-tungstenite` (zero-copy frame parser) |
-| HTTP REST | `reqwest` + `rustls` | Setup/balance/liquidation, not hot path. rustls = no OpenSSL. |
-| JSON parsing | `simd-json` (hot path) + `serde_json` (setup) | 5-10x faster than serde_json with SIMD |
-| HMAC-SHA256 | `ring` | Fastest in ecosystem, assembly-accelerated, audited (BoringSSL fork) |
-| Lock-free queue | `crossbeam-channel` SPSC | ~50ns send+recv, no tokio scheduler overhead |
-| Allocator | `mimalloc` global | -10-30% allocation latency, reduces jitter |
-| Logging | `tracing` + `tracing-appender` non-blocking | No I/O on hot path |
-| Errors | `anyhow` + `thiserror` | Hybrid: anyhow at boundaries, thiserror in libs |
-| CLI/config | `clap` + `toml` + env vars | Standard |
+## What it found
 
-## Kernel tuning (EC2 Ubuntu)
+The interesting part isn't the engine — it's the **shadow trader**
+([`src/shadow_trader.rs`](src/shadow_trader.rs)). After each detection it waits
+`Y` ms, re-reads the live orderbook for all three legs, and re-prices the trade
+applying every filter Binance actually enforces on a real order:
+
+1. **`LOT_SIZE.stepSize`** — quantity is truncated *down* to the step. You buy
+   less than the backtest thinks.
+2. **`LOT_SIZE.minQty`** — below the minimum after truncation, the leg is rejected
+   outright.
+3. **`NOTIONAL.minNotional`** — `qty × price` must clear the minimum order value.
+4. **L1 depth + buffer** — `available = top_of_book_qty × 0.8`; if your size
+   exceeds it, skip. This is the dominant killer.
+5. **Denominator fix** — profit ratio divides by what you *actually spent*
+   (`used_a`), not the nominal budget. Using the budget injects a systematic
+   negative bias (~−2.5% on BTC legs).
+
+A naive backtest skips all five. Replicate them and the picture inverts:
+
+| metric (Y=25ms, post-parity) | median |
+|---|---|
+| detected profit (naive)      | **+15.93 bps** |
+| shadow profit (filter-aware) | **−42.85 bps** |
+| **delta** (the backtest's lie) | **−66 bps** |
+
+Of ~23,500 filter-aware fills, only ~16% showed positive shadow profit — and
+**every** positive cluster was a structural artifact (stale fan-token books,
+KYC-walled IDR cross-currency pairs, illiquid exotics), not a tradeable edge. An
+ex-ante "ghost rule" (capture rate > 95% **and** thin top-of-book) flags 100% of
+the top-10 phantom paths.
+
+**The honest bound:** the shadow trader is a *zero-latency, no-queue,
+no-adverse-selection* model — an impossible best case. If even that loses after
+fees, a real participant loses more. The bound is robust; the exact magnitude is
+not — detections are time-clustered, so the effective sample is far below the
+nominal count and the number is regime-dependent. What generalizes is **existence
+and order of magnitude (tens of bps), measured in-sample over a 72h window** — not
+a universal constant.
+
+Full methodology in the working paper (SSRN, link TBD).
+
+## Run it yourself
 
 ```bash
-# 1. Disable Nagle's algorithm
-sysctl -w net.ipv4.tcp_low_latency=1
-
-# 2. Bigger receive buffers
-sysctl -w net.core.rmem_max=16777216
-sysctl -w net.core.rmem_default=16777216
-
-# 3. Disable interrupt coalescing on NIC (lower latency, higher CPU)
-ethtool -C eth0 rx-usecs 0 tx-usecs 0
-
-# 4. Transparent Huge Pages → madvise
-echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
-
-# 5. CPU governor → performance
-echo performance > /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
-
-# 6. Disable CPU C-states (avoid wake-up jitter)
-# (set in /etc/default/grub: GRUB_CMDLINE_LINUX="intel_idle.max_cstate=1 processor.max_cstate=1")
-```
-
-## Status
-
-🚧 **Scaffold only — no functional code yet.**
-
-The Python implementation in [tech-and-finance/ArbitraggioTriangolare](https://github.com/tech-and-finance/ArbitraggioTriangolare) is the working reference; this repo is parallel work for the Tier 2 optimization (sub-20ms reaction target).
-
-## Roadmap
-
-See `docs/PORTING-PLAN.md` (TBD) for module-by-module port plan with effort estimates.
-
-Total effort (Gemini-validated): **130-160h** (Claude+user collaboration, 8h/day = 3-4 weeks intensive).
-
-## Build & run (when functional)
-
-```bash
-# Release with maximum optimization
+# Build with full optimization (LTO, single codegen unit)
 cargo build --release
 
-# Pin to CPU 1-3, leave core 0 for OS/IRQ
+# Run tests (unit + integration parity vs Python reference)
+cargo test
+
+# Benchmarks (criterion)
+cargo bench
+
+# Pin to cores 1–3, leave core 0 for OS/IRQ
 taskset -c 1-3 ./target/release/arbitraggio-triangolare --help
 ```
 
-## Validation
+Trading is **disabled by default** (`auto_trade_enabled = false`, `dry_run =
+true`): the bot detects, shadow-prices, and logs JSONL, but never places a real
+order. Flipping it to live requires explicit config changes in two places (an
+intentional anti-footgun).
 
-Side-by-side parity testing vs Python reference:
-- Same WebSocket subscription
-- Identical opportunity detection (path + profit_perc match within 0.0001%)
-- Latency trace via `tracing` + `tracing-chrome` (Gantt diagram)
+If you write arbitrage backtests, the reusable part is the filter walk in
+[`src/shadow_trader.rs`](src/shadow_trader.rs) — fork it, port it, and see how much
+your own backtest is lying to you.
+
+## Why Rust (and why tokio is allowed but confined)
+
+C++ vs Rust on this workload is a <5% delta (90% of wall-clock is network I/O);
+Rust wins on safety (no segfault/race = no money lost), ecosystem, and
+time-to-market. The WS layer uses an **isolated `current_thread` tokio runtime**
+hosted inside a CPU-pinned `std::thread` — async clothes on a sync loop — while the
+analysis/decision hot path is 100% sync (`std::thread` + `crossbeam-channel`, zero
+tokio). Rationale and the rejected all-sync alternative are documented in
+`docs/` and in the project's ADRs.
 
 ## License
 
-MIT (see [LICENSE](LICENSE))
+MIT — see [LICENSE](LICENSE).
 
 ## Reference
 
-- Python source: [tech-and-finance/ArbitraggioTriangolare](https://github.com/tech-and-finance/ArbitraggioTriangolare)
-- Blog post draft (Tier 1 + Tier 2 narrative): TBD
+- Python source & story: [tech-and-finance/ArbitraggioTriangolare](https://github.com/tech-and-finance/ArbitraggioTriangolare)
+- Blog: *"Why your triangular-arbitrage backtest lies"* (link TBD)
+- Working paper: *The Illusion of Retail Triangular Arbitrage* (SSRN, link TBD)
