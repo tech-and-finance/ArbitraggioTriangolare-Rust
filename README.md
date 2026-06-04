@@ -11,7 +11,9 @@ A lock-free, CPU-pinned triangular-arbitrage engine for Binance Spot, with a
 fantasy profit a naive backtest reports.
 
 Companion to the Python original ([tech-and-finance/ArbitraggioTriangolare](https://github.com/tech-and-finance/ArbitraggioTriangolare))
-and to the write-up *"Why your triangular-arbitrage backtest lies"* (link TBD).
+and to the blog series *Notes from a triangular arbitrage bot* — in particular
+[**The shadow trader**](https://domenicogiordano.dev/posts/the-shadow-trader),
+which tells the story behind this engine.
 
 ---
 
@@ -149,5 +151,5 @@ MIT — see [LICENSE](LICENSE).
 ## Reference
 
 - Python source & story: [tech-and-finance/ArbitraggioTriangolare](https://github.com/tech-and-finance/ArbitraggioTriangolare)
-- Blog: *"Why your triangular-arbitrage backtest lies"* (link TBD)
+- Blog series *Notes from a triangular arbitrage bot*: [Three bugs before the market](https://domenicogiordano.dev/posts/three-bugs-before-the-market) · [The most useful bug I shipped](https://domenicogiordano.dev/posts/the-most-useful-bug-i-shipped) · [The shadow trader](https://domenicogiordano.dev/posts/the-shadow-trader)
 - Working paper: *The Illusion of Retail Triangular Arbitrage* (SSRN, link TBD)
